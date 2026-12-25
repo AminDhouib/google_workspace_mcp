@@ -133,9 +133,7 @@ async def test_signature_is_marked_in_html_part(as_draft: bool, quoted: bool) ->
     reply_fields = {}
     if quoted:
         users.threads().get().execute.return_value = {
-            "messages": [
-                _thread_message("<parent@example.com>", date="unknown", text="Original")
-            ]
+            "messages": [_thread_message("<parent@example.com>", text="Original")]
         }
         reply_fields = {"thread_id": "thread123", "quote_original": True}
 
@@ -163,7 +161,65 @@ async def test_signature_is_marked_in_html_part(as_draft: bool, quoted: bool) ->
     assert plain.replace("\r\n", "\n").startswith("Hi Jane\n\nAlex\n")
     assert markup.count("gmail_signature") == 1
     if quoted:
-        assert markup.startswith(f"{signed}<div><br></div><div>")
-        assert "> Original" in plain and "<div>&gt; Original</div>" in markup
+        assert markup.startswith(
+            f'{signed}</div><br><div class="gmail_quote gmail_quote_container">'
+        )
+        assert "> Original" in plain and "&gt; Original" not in markup
     else:
         assert markup.rstrip() == f"{signed}</div>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_draft", [False, True])
+@pytest.mark.parametrize(
+    ("body", "body_format"),
+    [("Thanks,\n\n- one\n- two", "plain"), ("<p>Thanks</p>", "html")],
+)
+@pytest.mark.parametrize("parent_html", [None, "<p>Original</p>"])
+async def test_quoted_reply_matches_the_attachment_free_bodies(
+    as_draft: bool, body: str, body_format: str, parent_html: str | None
+) -> None:
+    """An attachment changes neither body part of a quoted reply."""
+    parts = []
+    for attachments in (None, [ATTACHMENT]):
+        service = _mock_gmail_service()
+        users = service.users.return_value
+        users.threads().get().execute.return_value = {
+            "messages": [
+                _thread_message(
+                    "<parent@example.com>", text="Original", html=parent_html
+                )
+            ]
+        }
+        await _unwrap(draft_gmail_message if as_draft else send_gmail_message)(
+            service=service,
+            user_google_email="user@example.com",
+            to="sender@example.com",
+            subject="Agreement",
+            body=body,
+            body_format=body_format,
+            thread_id="thread123",
+            quote_original=True,
+            attachments=attachments,
+        )
+        if as_draft:
+            raw = users.drafts().create.call_args.kwargs["body"]["message"]["raw"]
+        else:
+            raw = users.messages().send.call_args.kwargs["body"]["raw"]
+        message = _parse(raw)
+        parts.append(
+            [
+                message.get_body(preferencelist=(kind,))
+                .get_content()
+                .replace("\r\n", "\n")
+                .rstrip("\n")
+                for kind in ("plain", "html")
+            ]
+        )
+
+    assert parts[0] == parts[1]
+    assert (
+        '<div class="gmail_quote gmail_quote_container">'
+        '<div dir="ltr" class="gmail_attr">On '
+    ) in parts[1][1]
+    assert '<blockquote class="gmail_quote"' in parts[1][1]

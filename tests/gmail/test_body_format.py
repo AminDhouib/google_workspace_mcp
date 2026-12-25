@@ -15,6 +15,7 @@ from core.attachment_storage import AttachmentStorage
 from core.utils import UserInputError
 from gmail.gmail_helpers import (
     _append_html_signature,
+    _build_web_compose_bodies,
     _signature_html_to_text,
     _wrap_signature_html,
     html_to_text_preserving_breaks,
@@ -385,18 +386,21 @@ class TestHtmlSignatureSeparator:
         assert html_to_text_preserving_breaks(result) == "Hello\n\nJane"
 
     def test_quoted_reply_signature_follows_block_body(self):
-        raw, *_ = _prepare_gmail_message(
-            subject="Re: Hi",
-            body="<p>Thanks</p>",
-            body_format="html",
-            signature_html=self.SIGNATURE,
-            quote_target={"html_body": "<p>Hi</p>"},
+        _, result = _build_web_compose_bodies(
+            "<p>Thanks</p>",
+            "html",
+            "auto",
+            {
+                "from": "Jane <jane@example.com>",
+                "date": "Tue, 7 Apr 2026 09:05:00 +0000",
+                "html_body": "<p>Hi</p>",
+            },
+            self.SIGNATURE,
         )
-        message = message_from_bytes(base64.urlsafe_b64decode(raw), policy=SMTP)
-        result = message.get_body(preferencelist=("html",)).get_content()
 
         assert result.startswith(
-            f'<p>Thanks</p>{self.WRAPPED}<br><br><div class="gmail_quote">'
+            f'<div dir="ltr"><p>Thanks</p>{self.WRAPPED}</div>'
+            '<br><div class="gmail_quote gmail_quote_container">'
         )
         assert "<p>Hi</p>" in result
 

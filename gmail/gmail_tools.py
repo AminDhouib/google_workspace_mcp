@@ -11,7 +11,6 @@ import binascii
 import json
 import re
 import mimetypes
-import html
 from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
@@ -69,10 +68,11 @@ from gmail.gmail_helpers import (
     RAW_BODY_TRUNCATE_LIMIT,
     THREAD_REPLY_CONTEXT_FIELDS,
     MessagePriority,
+    _HIDDEN_FROM_CONVERSATION_LABELS,
     _STALE_GMAIL_TAB_WARNING,
     _analyze_thread_ownership_impl,
-    _append_html_signature,
     _build_forward_content,
+    _build_web_compose_bodies,
     _build_web_compose_raw,
     _checked_header,
     _clean_gmail_snippet,
@@ -94,10 +94,12 @@ from gmail.gmail_helpers import (
     _priority_headers,
     _reject_entity_escaped_html_body,
     _reply_subject,
+    _require_visible_reply_target,
     _resolve_reply_quote,
     _retryable_result_ids,
     _send_as_display_name,
     _send_existing_draft,
+    _skipped_hidden_note,
     _update_draft_addressing,
     _update_rebuild_reasons,
     apply_gmail_filter_to_existing,
@@ -692,41 +694,6 @@ async def _fetch_raw_message_contents(
     return raw_contents
 
 
-def _build_reply_quote(
-    body_format: Literal["plain", "html"], original: Dict[str, Any]
-) -> str:
-    """Build the attribution and quoted original of a reply with attachments.
-
-    Attachment-free replies use the Gmail-web quote built by
-    ``_build_web_reply_bodies``.
-    """
-    sender = original.get("from") or "unknown"
-    if original.get("date"):
-        attribution = f"On {original['date']}, {sender} wrote:"
-    else:
-        attribution = f"{sender} wrote:"
-
-    if body_format == "html":
-        orig_html = original.get("html_body") or ""
-        if not orig_html:
-            orig_text = original.get("text_body", "")
-            orig_html = f"<pre>{html.escape(orig_text)}</pre>"
-
-        return (
-            '<br><br><div class="gmail_quote">'
-            f"<span>{html.escape(attribution)}</span><br>"
-            '<blockquote style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex">'
-            f"{orig_html}"
-            "</blockquote></div>"
-        )
-
-    orig_text = original.get("text_body") or ""
-    if not orig_text and original.get("html_body"):
-        orig_text = _html_to_text(original["html_body"])
-    quoted_lines = "\n".join(f"> {line}" for line in orig_text.splitlines())
-    return f"{attribution}\n{quoted_lines}"
-
-
 def _format_attachment_result(attached_count: int, requested_count: int) -> str:
     """Format attachment result message for user-facing responses."""
     if requested_count <= 0:
@@ -994,6 +961,7 @@ async def _fetch_thread_reply_context(
 
     message_contexts = []
     eligible_contexts = []
+    hidden_since_last_eligible = 0
     for msg in messages:
         labels = msg.get("labelIds", [])
         payload = msg.get("payload", {})
@@ -1010,18 +978,15 @@ async def _fetch_thread_reply_context(
             "date": headers.get("Date", ""),
         }
         message_contexts.append(context)
-        # Automatic selection only considers actual sent or received messages.
-        # Gmail web renders a reaction as a chip on its parent, so a reply
-        # parented on one is hidden from the conversation view. Keep every
-        # context above so an explicit In-Reply-To can still resolve to the
-        # exact message the caller selected.
-        if (
-            context["message_id"]
-            and "DRAFT" not in labels
-            and "TRASH" not in labels
-            and not _is_email_reaction(payload)
-        ):
+        # Automatic selection skips what Gmail web hides from the conversation;
+        # every context stays above so an explicit In-Reply-To can target any.
+        if not context["message_id"] or "DRAFT" in labels:
+            continue
+        if _HIDDEN_FROM_CONVERSATION_LABELS & set(labels):
+            hidden_since_last_eligible += 1
+        elif not _is_email_reaction(payload):
             eligible_contexts.append(context)
+            hidden_since_last_eligible = 0
 
     target = None
     if in_reply_to:
@@ -1050,6 +1015,8 @@ async def _fetch_thread_reply_context(
             msg["message_id"] for msg in eligible_contexts if msg.get("message_id")
         ],
         "target": target,
+        # Trash/Spam messages newer than an automatically chosen target.
+        "skipped_hidden": 0 if in_reply_to else hidden_since_last_eligible,
     }
 
 
@@ -1265,8 +1232,6 @@ def _prepare_gmail_message(
     priority: MessagePriority = "normal",
     direction: TextDirection = "auto",
     prefix_reply_subject: bool = True,
-    signature_html: str = "",
-    quote_target: Optional[Dict[str, Any]] = None,
 ) -> tuple[str, Optional[str], int, List[str]]:
     """
     Prepare a Gmail message with threading and attachment support.
@@ -1289,8 +1254,6 @@ def _prepare_gmail_message(
         direction: Base text direction of the HTML part derived from a plain body.
         prefix_reply_subject: Add 'Re:' to a reply's subject. A draft update passes
             False so a stored subject is written back unchanged.
-        signature_html: Signature appended to the body.
-        quote_target: Message quoted below the signature.
 
     Returns:
         Tuple of (raw_message, thread_id, attached_count, attachment_errors)
@@ -1338,9 +1301,7 @@ def _prepare_gmail_message(
     for name, value in _priority_headers(priority):
         message[name] = value
 
-    quote = _build_reply_quote(normalized_format, quote_target) if quote_target else ""
     if normalized_format == "html":
-        body = f"{_append_html_signature(body, signature_html)}{quote}"
         # Include a text/plain fallback so reply drafts and recipients don't
         # depend on clients successfully parsing HTML-only bodies. This is what
         # a non-HTML client actually displays, so block boundaries have to
@@ -1351,9 +1312,7 @@ def _prepare_gmail_message(
         message.set_content(plain_body)
         message.add_alternative(body, subtype="html")
     else:
-        plain_part, html_part = _derive_web_bodies(
-            body, "plain", direction, signature_html, quote
-        )
+        plain_part, html_part = _derive_web_bodies(body, "plain", direction)
         message.set_content(plain_part)
         message.add_alternative(html_part, subtype="html")
 
@@ -2669,7 +2628,7 @@ async def send_gmail_message(
     thread_id: Annotated[
         Optional[str],
         Field(
-            description="Optional Gmail thread ID to reply within. When in_reply_to is omitted, replies to the latest non-draft, non-trash message with an RFC Message-ID.",
+            description="Optional Gmail thread ID to reply within. When in_reply_to is omitted, replies to the latest non-draft message outside Trash and Spam with an RFC Message-ID, and fails when every message is in Trash or Spam.",
         ),
     ] = None,
     in_reply_to: Annotated[
@@ -2766,8 +2725,9 @@ async def send_gmail_message(
             the email will be sent from the authenticated user's primary email address.
         user_google_email (str): The user's Google email address. Required for authentication.
         thread_id (Optional[str]): Optional Gmail thread ID to reply within. When
-            in_reply_to is omitted, replies to the latest non-draft, non-trash message
-            with an RFC Message-ID.
+            in_reply_to is omitted, replies to the latest non-draft message outside
+            Trash and Spam with an RFC Message-ID, and fails when the only such messages
+            are in Trash or Spam.
         in_reply_to (Optional[str]): Optional RFC Message-ID to explicitly reply to
             a specific message. Omit to reply to the latest eligible message.
         references (Optional[str]): Optional RFC Message-ID ancestry chain. Normally
@@ -3018,6 +2978,7 @@ async def send_gmail_message(
             in_reply_to=in_reply_to,
             include_bodies=quote_original,
         )
+        _require_visible_reply_target(thread_id, reply_context)
 
     target_reply = reply_context.get("target") if reply_context else None
     if thread_id and (not in_reply_to or not references):
@@ -3053,29 +3014,35 @@ async def send_gmail_message(
 
     resolved_attachments = await _resolve_url_attachments(attachments)
     quote_target, quote_note = (
-        _resolve_reply_quote(target_reply, web_path=not resolved_attachments)
+        _resolve_reply_quote(target_reply)
         if thread_id and quote_original
         else (None, "")
     )
+    skipped_note = _skipped_hidden_note(reply_context)
     if resolved_attachments:
+        plain_part, html_part = _build_web_compose_bodies(
+            body,
+            body_format,
+            direction,
+            quote_target,
+            signature_html,
+        )
         raw_message, thread_id_final, attached_count, attachment_errors = (
             _prepare_gmail_message(
                 subject=subject,
-                body=body,
-                direction=direction,
+                body=html_part,
+                plain_body=plain_part,
                 to=to,
                 cc=cc,
                 bcc=bcc,
                 thread_id=thread_id,
                 in_reply_to=in_reply_to,
                 references=references,
-                body_format=body_format,
+                body_format="html",
                 from_email=sender_email,
                 from_name=from_name,
                 attachments=resolved_attachments,
                 priority=priority,
-                signature_html=signature_html,
-                quote_target=quote_target,
             )
         )
     else:
@@ -3124,8 +3091,8 @@ async def send_gmail_message(
         attachment_info = _format_attachment_result(
             attached_count, requested_attachment_count
         )
-        return f"Email sent{attachment_info}! Message ID: {message_id}{quote_note}"
-    return f"Email sent! Message ID: {message_id}{quote_note}"
+        return f"Email sent{attachment_info}! Message ID: {message_id}{quote_note}{skipped_note}"
+    return f"Email sent! Message ID: {message_id}{quote_note}{skipped_note}"
 
 
 async def _download_message_attachments(
@@ -3449,7 +3416,7 @@ async def draft_gmail_message(
     thread_id: Annotated[
         Optional[str],
         Field(
-            description="Optional Gmail thread ID to reply within. When in_reply_to is omitted, replies to the latest non-draft, non-trash message with an RFC Message-ID.",
+            description="Optional Gmail thread ID to reply within. When in_reply_to is omitted, replies to the latest non-draft message outside Trash and Spam with an RFC Message-ID, and fails when every message is in Trash or Spam.",
         ),
     ] = None,
     in_reply_to: Annotated[
@@ -3570,8 +3537,9 @@ async def draft_gmail_message(
             usable Send-As entry, falling back to the authenticated user's email when Gmail
             returns no usable entry or settings access is not authorized.
         thread_id (Optional[str]): Optional Gmail thread ID to reply within. When
-            in_reply_to is omitted, replies to the latest non-draft, non-trash message
-            with an RFC Message-ID.
+            in_reply_to is omitted, replies to the latest non-draft message outside
+            Trash and Spam with an RFC Message-ID, and fails when the only such messages
+            are in Trash or Spam.
         in_reply_to (Optional[str]): Optional RFC Message-ID to explicitly reply to
             a specific message. Omit to reply to the latest eligible message.
         references (Optional[str]): Optional RFC Message-ID ancestry chain. Normally
@@ -3957,6 +3925,7 @@ async def draft_gmail_message(
             in_reply_to=in_reply_to,
             include_bodies=quote_original,
         )
+        _require_visible_reply_target(thread_id, reply_context)
 
     target_reply = reply_context.get("target") if reply_context else None
     if thread_id and (not in_reply_to or not references):
@@ -3986,17 +3955,25 @@ async def draft_gmail_message(
         attachments
     )
     quote_target, quote_note = (
-        _resolve_reply_quote(target_reply, web_path=not resolved_attachments)
+        _resolve_reply_quote(target_reply)
         if thread_id and quote_original
         else (None, "")
     )
+    skipped_note = _skipped_hidden_note(reply_context)
     if resolved_attachments:
+        plain_part, html_part = _build_web_compose_bodies(
+            draft_body,
+            body_format,
+            direction,
+            quote_target,
+            signature_html,
+        )
         raw_message, _thread_id_final, attached_count, attachment_errors = (
             _prepare_gmail_message(
                 subject=subject,
-                body=draft_body,
-                body_format=body_format,
-                direction=direction,
+                body=html_part,
+                plain_body=plain_part,
+                body_format="html",
                 to=to,
                 cc=cc,
                 bcc=bcc,
@@ -4007,8 +3984,6 @@ async def draft_gmail_message(
                 from_name=from_name,
                 attachments=resolved_attachments,
                 priority=priority,
-                signature_html=signature_html,
-                quote_target=quote_target,
                 prefix_reply_subject=not is_update,
             )
         )
@@ -4067,7 +4042,7 @@ async def draft_gmail_message(
         )
         return (
             f"Draft updated{attachment_info}! Draft ID: {draft_id}{quote_note}"
-            + _STALE_GMAIL_TAB_WARNING
+            f"{skipped_note}{_STALE_GMAIL_TAB_WARNING}"
         )
 
     # Create the draft
@@ -4076,7 +4051,7 @@ async def draft_gmail_message(
         num_retries=GOOGLE_API_WRITE_RETRIES,
     )
     draft_id = created_draft.get("id")
-    return f"Draft created{attachment_info}! Draft ID: {draft_id}{quote_note}"
+    return f"Draft created{attachment_info}! Draft ID: {draft_id}{quote_note}{skipped_note}"
 
 
 def _format_thread_content(
