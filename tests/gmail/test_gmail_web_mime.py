@@ -289,7 +289,7 @@ class TestPlainBodyLists:
             "* * *",
             "-5 degrees",
             "*emphasis* here",
-            "**bold** here",
+            "**bold here",
             "– en dash",
             "2026. Something",
             "1.5 hours",
@@ -317,6 +317,113 @@ class TestPlainBodyLists:
     def test_verbatim_links_but_keeps_markers(self):
         assert plain_body_to_html("- https://example.com\n1. x", verbatim=True) == (
             f"<div>- {_link('https://example.com')}</div><div>1. x</div>"
+        )
+
+
+class TestPlainBodyInlineMarkdown:
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("a **bold** word", "a <b>bold</b> word"),
+            ("**one two**, **three**.", "<b>one two</b>, <b>three</b>."),
+            ("**a & <b>**", "<b>a &amp; &lt;b&gt;</b>"),
+            ("**a  b**", "<b>a&nbsp;&nbsp;b</b>"),
+            ("这是**重点**内容", "这是<b>重点</b>内容"),
+            ("**https://example.com**", f"<b>{_link('https://example.com')}</b>"),
+            (
+                "**see https://example.com.**",
+                f"<b>see {_link('https://example.com')}.</b>",
+            ),
+        ],
+    )
+    def test_bold(self, text, expected):
+        assert plain_body_to_html(text) == f"<div>{expected}</div>"
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            (
+                "see [the docs](https://example.com/?a=1&b=2).",
+                'see <a href="https://example.com/?a=1&amp;b=2">the docs</a>.',
+            ),
+            (
+                "[a](https://a.example),[b](https://b.example)",
+                '<a href="https://a.example">a</a>,<a href="https://b.example">b</a>',
+            ),
+            (
+                "[wiki](https://example.com/A_(b))",
+                '<a href="https://example.com/A_(b)">wiki</a>',
+            ),
+            (
+                '[<i> "q"](https://example.com)',
+                '<a href="https://example.com">&lt;i&gt; &quot;q&quot;</a>',
+            ),
+            (
+                "[https://example.com](https://example.com)",
+                _link("https://example.com"),
+            ),
+            (
+                "**[docs](https://example.com)**",
+                '<b><a href="https://example.com">docs</a></b>',
+            ),
+            (
+                "[**docs**](https://example.com)",
+                '<a href="https://example.com"><b>docs</b></a>',
+            ),
+        ],
+    )
+    def test_link(self, text, expected):
+        assert plain_body_to_html(text) == f"<div>{expected}</div>"
+
+    def test_list_items_are_formatted(self):
+        text = "- **Docs**: [here](https://example.com)"
+        assert plain_body_to_html(text) == (
+            '<ul><li><b>Docs</b>: <a href="https://example.com">here</a></li></ul>'
+        )
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "2 ** 3 ** 4",
+            "2**3**4",
+            "**",
+            "****",
+            "** spaced **",
+            "**open ** end",
+            "f(**a, **b)",
+            "***both***",
+            "*single* _x_ `code`",
+            "# heading",
+            "[x](javascript:alert(1))",
+            "[x](www.example.com)",
+            "[x]",
+            "[ ](x)",
+        ],
+    )
+    def test_look_alikes_stay_text(self, text):
+        assert plain_body_to_html(text) == f"<div>{text}</div>"
+
+    def test_bold_does_not_span_lines(self):
+        assert plain_body_to_html("**a\nb**") == "<div>**a</div><div>b**</div>"
+
+    def test_markers_inside_a_url_are_part_of_it(self):
+        url = "https://example.com/a/**/b/**/c"
+        assert plain_body_to_html(f"**{url}") == f"<div>**{_link(url)}</div>"
+
+    def test_unsupported_link_forms_only_link_the_url(self):
+        link = _link("https://example.com")
+        assert plain_body_to_html("![x](https://example.com)") == (
+            f"<div>![x]({link})</div>"
+        )
+        assert plain_body_to_html("[ ](https://example.com)") == (
+            f"<div>[ ]({link})</div>"
+        )
+
+    def test_verbatim_leaves_markdown_as_text(self):
+        # A quoted sender must not be able to hide a URL behind a label.
+        text = "**hi** [bank](https://example.com)"
+        assert plain_body_to_html(text, verbatim=True) == (
+            f"<div>**hi** [bank]({_link('https://example.com')})</div>"
         )
 
 

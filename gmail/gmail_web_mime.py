@@ -40,11 +40,22 @@ _ADDRESS_HEADER = HeaderRegistry()
 _PHRASE_SPECIALS = frozenset('()<>[]:;@\\,."')
 _FORWARD_SEPARATOR = "---------- Forwarded message ---------"
 
-# A bare URL ends at whitespace, at characters never valid in one, and at the
+# A URL ends at whitespace, at characters never valid in one, and at the
 # typographic quotes and CJK punctuation that prose puts right after it.
 _URL_RE = re.compile(
     r"(?<![A-Za-z0-9_])https?://(?=\w)[^\s<>\"`“”‘’«»。，、；：！？（）「」『』【】《》]+",
     re.IGNORECASE,
+)
+# The same, or ``[text](https://url)`` whose URL may hold balanced parentheses.
+_MARKDOWN_OR_URL_RE = re.compile(
+    r"(?<!!)\[(?=\s*[^\s\]])(?P<label>[^\[\]]+)\]"
+    r"\((?P<href>https?://(?=\w)(?:[^\s()<>\"`]|\([^\s()<>\"`]*\))+)\)"
+    rf"|{_URL_RE.pattern}",
+    re.IGNORECASE,
+)
+# ``**bold**`` hugging its text and not glued to a word, as in ``2**3**4``.
+_BOLD_RE = re.compile(
+    r"(?<![A-Za-z0-9*])\*\*(?=[^\s*])(?:(?!\*\*).)+(?<=[^\s*])\*\*(?![A-Za-z0-9*])"
 )
 # A list line: marker, one space, text. Rules such as "* * *" are not items.
 _LIST_ITEM_RE = re.compile(
@@ -152,28 +163,50 @@ def _escape_body(text: str) -> str:
 
 
 def _trim_url(url: str) -> str:
-    """Drop sentence punctuation and unbalanced closers from the end of a URL."""
+    """Drop sentence punctuation, unbalanced closers and ``**`` ending a URL."""
     surplus = {
         ")": url.count(")") - url.count("("),
         "]": url.count("]") - url.count("["),
         "'": url.count("'") % 2,
     }
     end = len(url)
-    while (char := url[end - 1]) in ".,;:!?" or surplus.get(char, 0) > 0:
+    while (
+        (char := url[end - 1]) in ".,;:!?"
+        or surplus.get(char, 0) > 0
+        or url.endswith("**", 0, end)
+    ):
         if char in surplus:
             surplus[char] -= 1
-        end -= 1
+        end -= 2 if char == "*" else 1
     return url[:end]
 
 
-def _link_spans(text: str) -> List[MarkupSpan]:
-    """Locate the bare http(s) URLs in raw text, with the anchor for each."""
+def _bold_spans(text: str) -> List[MarkupSpan]:
+    """Locate the ``**`` markers around bold text, with the tag for each."""
     spans = []
-    for match in _URL_RE.finditer(text):
-        url = _trim_url(match.group())
-        safe_url = _escape_body(url)
-        anchor = f'<a href="{safe_url}">{safe_url}</a>'
-        spans.append((match.start(), match.start() + len(url), anchor))
+    for match in _BOLD_RE.finditer(text):
+        start, end = match.span()
+        spans += [(start, start + 2, "<b>"), (end - 2, end, "</b>")]
+    return spans
+
+
+def _link_spans(text: str, markdown: bool) -> List[MarkupSpan]:
+    """Locate the http(s) links in raw text, with the anchor for each.
+
+    Bare URLs always count; ``[text](url)`` links only with ``markdown``.
+    """
+    spans = []
+    for match in (_MARKDOWN_OR_URL_RE if markdown else _URL_RE).finditer(text):
+        label = match["label"] if markdown else None
+        if label:
+            url, end = match["href"], match.end()
+            content = _apply_markup(label, _bold_spans(label))
+        else:
+            url = _trim_url(match.group())
+            end = match.start() + len(url)
+            content = _escape_body(url)
+        anchor = f'<a href="{_escape_body(url)}">{content}</a>'
+        spans.append((match.start(), end, anchor))
     return spans
 
 
@@ -188,14 +221,21 @@ def _apply_markup(text: str, spans: List[MarkupSpan]) -> str:
     return "".join(parts)
 
 
-def _line_to_html(line: str) -> str:
+def _line_to_html(line: str, markdown: bool) -> str:
     """Convert the text of one line (or list item) to inline HTML."""
+    spans = _link_spans(line, markdown)
+    if markdown:
+        # Blank out the links so that a ``**`` inside one is never a marker.
+        masked = line
+        for start, end, _ in spans:
+            masked = masked[:start] + "." * (end - start) + masked[end:]
+        spans = sorted(spans + _bold_spans(masked))
     # HTML collapses ASCII spaces; preserve indentation and spacing. Markup never
     # starts, ends or doubles a space, so this only touches the text.
     return re.sub(
         r"^ +| +$| {2,}",
         lambda match: "&nbsp;" * len(match.group()),
-        _apply_markup(line, _link_spans(line)),
+        _apply_markup(line, spans),
     )
 
 
@@ -204,8 +244,9 @@ def plain_body_to_html(text: str, *, verbatim: bool = False) -> str:
 
     Each line becomes ``<div>line</div>``; blank lines become ``<div><br></div>``.
     Bare http(s) URLs become links, and consecutive ``- item`` or ``1. item``
-    lines become a list. ``verbatim`` leaves list markers as text: use it for
-    someone else's message, which a quote or forward must not restructure.
+    lines become a list; ``**bold**`` and ``[text](https://url)`` are the only
+    Markdown converted. ``verbatim`` only links bare URLs: use it for
+    someone else's message, which a quote or forward must not reinterpret.
     Returned value is the inner HTML (caller wraps it in the ltr container).
     """
     lines = text.replace("\r\n", "\n").replace("\r", "\n").expandtabs().split("\n")
@@ -228,11 +269,11 @@ def plain_body_to_html(text: str, *, verbatim: bool = False) -> str:
             open_tag = tag
         last_number = number
         if item:
-            parts.append(f"<li>{_line_to_html(line[item.end() :])}</li>")
+            parts.append(f"<li>{_line_to_html(line[item.end() :], markdown=True)}</li>")
         elif line == "":
             parts.append("<div><br></div>")
         else:
-            parts.append(f"<div>{_line_to_html(line)}</div>")
+            parts.append(f"<div>{_line_to_html(line, markdown=not verbatim)}</div>")
     if open_tag:
         parts.append(f"</{open_tag}>")
     return "".join(parts)
