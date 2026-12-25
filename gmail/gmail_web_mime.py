@@ -257,7 +257,8 @@ def _match_list_items(lines: List[str]) -> List[Optional[re.Match[str]]]:
 def plain_body_to_html(text: str, *, verbatim: bool = False) -> str:
     """Convert a plain-text body to the HTML Gmail's composer would produce.
 
-    Each line becomes ``<div>line</div>``; blank lines become ``<div><br></div>``.
+    Each line becomes ``<div>line</div>``; blank lines become ``<div><br></div>``,
+    except the first one after a list, whose own margin already shows that gap.
     Bare http(s) URLs become links, and consecutive ``- item`` or ``1. item``
     lines become a list (a lone bullet stays text); ``**bold**`` and
     ``[text](https://url)`` are the only Markdown converted. ``verbatim`` only
@@ -276,6 +277,7 @@ def plain_body_to_html(text: str, *, verbatim: bool = False) -> str:
         # A repeated number is the lazy "1. 1. 1." style; any other jump starts
         # a new list so the displayed numbers match the text.
         renumbered = tag == "ol" and number not in (last_number, last_number + 1)
+        ends_list = bool(open_tag) and not tag
         if tag != open_tag or renumbered:
             if open_tag:
                 parts.append(f"</{open_tag}>")
@@ -287,7 +289,8 @@ def plain_body_to_html(text: str, *, verbatim: bool = False) -> str:
         if item:
             parts.append(f"<li>{_line_to_html(line[item.end() :], markdown=True)}</li>")
         elif line == "":
-            parts.append("<div><br></div>")
+            if not ends_list:
+                parts.append("<div><br></div>")
         else:
             parts.append(f"<div>{_line_to_html(line, markdown=not verbatim)}</div>")
     if open_tag:
