@@ -13,6 +13,7 @@ import ssl
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+import fastmcp
 from fastmcp.exceptions import ToolError
 from googleapiclient.errors import HttpError
 
@@ -481,6 +482,14 @@ def _clean_emails(member_emails: Optional[List[str]], caller_email: str) -> List
     return emails
 
 
+def _chat_error_detail(error: Exception) -> str:
+    if fastmcp.settings.mask_error_details:
+        if isinstance(error, HttpError):
+            return f"HTTP {error.resp.status}"
+        return "network error" if isinstance(error, OSError) else "unexpected error"
+    return getattr(error, "reason", None) or str(error)
+
+
 async def _setup_space(
     chat_service, display_name: str, member_emails: List[str]
 ) -> Tuple[str, str]:
@@ -498,13 +507,13 @@ async def _setup_space(
     try:
         try:
             space = await asyncio.to_thread(setup(body=body).execute)
-        except OSError as e:
+        except OSError:
             # The same requestId makes the retry return a space the first call created.
-            logger.warning(f"spaces.setup interrupted ({e}); retrying with requestId")
+            logger.warning("spaces.setup interrupted, retrying with requestId")
             space = await asyncio.to_thread(setup(body=body).execute)
     except OSError as e:
         raise ToolError(
-            f"Creating space '{display_name}' was interrupted twice ({e}), so it "
+            f"Creating space '{display_name}' was interrupted twice ({_chat_error_detail(e)}), so it "
             "may already exist. Check list_spaces before retrying."
         ) from e
     except HttpError as e:
@@ -514,6 +523,10 @@ async def _setup_space(
                 "lacks. Re-authenticate with the default Chat scopes and retry."
             ) from e
         raise
+    except Exception as e:
+        if not fastmcp.settings.mask_error_details:
+            raise
+        raise ToolError("Space setup failed. Check list_spaces before retrying.") from e
     space_id = space["name"]
     note = (
         f"Created space '{space.get('displayName', display_name)}' (ID: {space_id}).\n"
@@ -538,15 +551,19 @@ async def _create_message(chat_service, request_params: dict, created_space: boo
         space_id = request_params["parent"]
         raise ToolError(
             f"Created space '{space_id}', but sending the message failed: "
-            f"{getattr(e, 'reason', None) or e}. Retry with space_id='{space_id}'."
+            f"{_chat_error_detail(e)}. Retry with space_id='{space_id}'."
         ) from e
-    except OSError as e:
+    except Exception as e:
         if not created_space:
+            if fastmcp.settings.mask_error_details:
+                raise ToolError(
+                    "Send interrupted. Check the space before retrying."
+                ) from e
             raise
         space_id = request_params["parent"]
         raise ToolError(
             f"Created space '{space_id}', but the message send was interrupted "
-            f"({e}), so it may or may not have been delivered. Check the space, "
+            f"({_chat_error_detail(e)}), so it may or may not have been delivered. Check the space, "
             f"then retry with space_id='{space_id}' if needed."
         ) from e
 
@@ -563,15 +580,14 @@ async def _pin_message(chat_service, space_id: str, message_name: str) -> str:
     except HttpError as e:
         if e.resp.status == 409:
             return "Already pinned."
-        logger.warning(f"Pinning '{message_name}' failed: {e}")
+        logger.warning("Pinning failed with HTTP %s", e.resp.status)
         if _is_scope_error(e):
             return (
                 "Pin failed (message was still delivered): pinning needs the "
                 "chat.spaces scope, which this token lacks."
             )
-        reason = getattr(e, "reason", None) or str(e)
-        return f"Pin failed (message was still delivered): {reason}"
+        return f"Pin failed (message was still delivered): {_chat_error_detail(e)}"
     except Exception as e:
-        logger.warning(f"Pinning '{message_name}' failed unexpectedly: {e}")
-        return f"Pin failed (message was still delivered): {e}"
+        logger.warning("Pinning failed with %s", type(e).__name__)
+        return f"Pin failed (message was still delivered): {_chat_error_detail(e)}"
     return f"Pinned. Pin ID: {pin.get('name', '')}"

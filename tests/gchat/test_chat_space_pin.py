@@ -4,6 +4,7 @@ import json
 import ssl
 from unittest.mock import ANY, AsyncMock, Mock
 
+import fastmcp
 import pytest
 from fastmcp.exceptions import ToolError
 from googleapiclient.errors import HttpError
@@ -374,3 +375,57 @@ async def test_blank_space_id_with_create_space_name_creates_the_space(
 
     chat_service.spaces.return_value.setup.assert_called_once()
     assert "Message sent to space 'spaces/NEW'" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masked", [True, False])
+@pytest.mark.parametrize("step", ["setup", "send", "pin"])
+@pytest.mark.parametrize("kind", ["http", "network", "unexpected"])
+async def test_chat_error_details(
+    chat_service: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    masked: bool,
+    step: str,
+    kind: str,
+) -> None:
+    monkeypatch.setattr(fastmcp.settings, "mask_error_details", masked)
+    spaces = chat_service.spaces.return_value
+    send = spaces.messages.return_value.create
+    operation = {
+        "setup": spaces.setup,
+        "send": send,
+        "pin": spaces.messagePins.return_value.create,
+    }[step]
+    private = "PRIVATE_TEST_DETAIL"
+    operation.return_value.execute.side_effect = {
+        "http": HttpError(
+            Response({"status": "400"}),
+            json.dumps({"error": {"message": private}}).encode(),
+        ),
+        "network": OSError(private),
+        "unexpected": ValueError(private),
+    }[kind]
+    if step == "pin":
+        result = await _send(create_space_name="Example", pin=True)
+        assert "message was still delivered" in result
+        send.assert_called_once()
+    else:
+        expected = (
+            Exception
+            if step == "setup" and kind == "unexpected" and not masked
+            else ToolError
+        )
+        with pytest.raises(expected) as exc:
+            await _send(create_space_name="Example")
+        result = str(exc.value)
+        if step == "send":
+            assert "space_id='spaces/NEW'" in result
+            send.assert_called_once()
+        else:
+            send.assert_not_called()
+    assert (private in result) is not masked
+    if masked:
+        assert private not in caplog.text
+        if kind == "http":
+            assert "HTTP 400" in result
