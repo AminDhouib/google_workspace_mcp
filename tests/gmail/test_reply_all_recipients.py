@@ -295,3 +295,9 @@ def test_refusal_does_not_echo_the_unreadable_header() -> None:
 
     assert "Could not read the recipients" in str(exc_info.value)
     assert "bob@example.com" not in str(exc_info.value)
+
+
+def test_keeps_escaped_quote_and_at_sign_beside_unreadable_self() -> None:
+    bob = r'"B \" ( @ X" <bob@example.com>'
+    _, cc = _derive({"from": "alice@example.com", "to": f"{bob}, {ME}["})
+    assert cc == bob

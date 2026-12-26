@@ -898,17 +898,15 @@ def _parse_original_recipients(header: str, known: set[str]) -> list[tuple[str, 
     if "" in read and header.count("@") > returned:
         # Quoted names, group names and comments address nobody. Mask the
         # parens inside quoted strings so comment removal cannot span two of them.
+        quoted = r'"(?:[^"\\]|\\.)*"'
         masked = re.sub(
-            r'"[^"]*"',
+            quoted,
             lambda m: m.group(0).replace("(", "\x00").replace(")", "\x01"),
             header,
         )
-        entries = re.sub(r'"[^"]*"(?=\s*[<:])|\([^()]*\)', " ", masked)
+        entries = re.sub(quoted + r"(?=\s*[<:])|\([^()]*\)", " ", masked)
         for part in re.split(r'[\s<>()\[\],;:"]+', entries):
             if "@" in part and part.strip("'").lower() not in known | read:
-                # Mailbox headers hold third-party PII; the error handler logs
-                # at warning, so the header stays at debug.
-                logger.debug("Unreadable recipients in original header: %r", header)
                 raise UserInputError(
                     "Could not read the recipients of the original message. "
                     "Pass 'to' and 'cc' explicitly without 'reply_all'."
