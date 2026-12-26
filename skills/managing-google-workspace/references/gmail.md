@@ -40,6 +40,9 @@ Get full content of a single message (subject, sender, recipients, date, Message
 | page_offset | integer | no | null | Start at 0 to return JSON body pages; follow next_offset until complete=true. Character offsets, not bytes. Requires format="full", full=false, body_format="text" or "html" |
 | page_size | integer | no | 20000 | Body characters per page, 1 to 20,000; requires page_offset |
 | expected_sha256 | string | no | null | Previous body_sha256; rejects a changed representation. Requires page_offset |
+| return_base64 | boolean | no | false | Return the raw .eml as JSON base64 byte ranges instead of a file; requires full=true and body_format="raw" |
+| offset | integer | no | null | Zero-based byte offset for return_base64=true; defaults to 0 |
+| length | integer | no | null | Bytes per range for return_base64=true; default 4194304 (4 MiB), maximum 8388608 (8 MiB) |
 
 Keep body_format and include_links unchanged while paging. The JSON includes body,
 page_offset, next_offset, total_chars, complete, and body_sha256, plus a headers object
@@ -68,9 +71,10 @@ Get all messages in a conversation thread.
 |-----------|------|----------|---------|-------|
 | thread_id | string | yes | | |
 | user_google_email | string | yes | | |
-| body_format | string | no | "text" | "text" (plaintext, HTML converted as fallback), "html" (raw HTML body) or "raw" (decoded MIME) |
+| body_format | string | no | "text" | "text" (plaintext, HTML converted as fallback), "html" (raw HTML body) or "raw" (decoded MIME); "html" and "raw" require format="full" |
 | include_analysis | boolean | no | false | Return a dict with the thread content plus ownership analysis (last sender, ball-in-court verdict, per-sender counts, participants) instead of a string |
-| include_links | boolean | no | false | Append a LINKS section listing the http(s) URLs from the HTML body that the text output omits; only applies to body_format="text" |
+| include_links | boolean | no | false | Append a LINKS section listing the http(s) URLs from the HTML body that the text output omits; only applies to body_format="text"; requires format="full" |
+| format | string | no | "full" | "full" (with bodies and attachments) or "metadata" (each message's Gmail message ID, Subject, From, To, Cc and Date, received time, labels and snippet, no bodies) |
 
 ### get_gmail_threads_content_batch
 Get content of multiple threads in one request. Auto-batches in chunks of 25.
@@ -92,6 +96,16 @@ Download an attachment to local disk (stdio mode) or get a temporary URL (HTTP m
 | user_google_email | string | yes | | |
 | attachment_index | integer | no | | Zero-based position from the message-content listing; lets the server re-resolve Gmail's refreshed attachment IDs before downloading |
 | return_base64 | boolean | no | false | Also include the attachment as standard base64 in the response, for clients that cannot reach the file path or URL |
+| offset | integer | no | null | With return_base64=true, return JSON byte ranges from this offset instead of a file |
+| length | integer | no | null | Bytes per range with return_base64=true; default 4194304 (4 MiB), maximum 8388608 (8 MiB) |
+
+With return_base64=true, offset or length on an attachment (and return_base64=true on a
+raw .eml export) returns JSON byte ranges: content_base64 (standard alphabet), total_size,
+offset, length, next_offset, complete, and a whole-file sha256. Decode each chunk, concatenate
+in offset order, follow next_offset until complete=true, then check the bytes against sha256.
+Every range re-downloads the whole object from Gmail, and WORKSPACE_MCP_MAX_FILE_BYTES still
+applies to it. A 4 MiB chunk is about 5.3 MiB of base64; pass a smaller length for tighter
+response limits.
 
 ---
 
