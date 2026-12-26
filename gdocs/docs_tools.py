@@ -8,17 +8,21 @@ import logging
 import asyncio
 import io
 import re
+from contextlib import closing
 from typing import List, Any, Literal, Optional, Union
 from urllib.parse import parse_qs, urlsplit
 
 from typing_extensions import TypedDict
 
+import google_auth_httplib2
+import httplib2
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseUpload
 
 from mcp.types import ToolAnnotations
 
 # Auth & server utilities
+from auth.google_auth import get_google_api_timeout
 from auth.service_decorator import require_google_service, require_multiple_services
 from core.file_limits import (
     FileTooLargeError,
@@ -2826,6 +2830,24 @@ async def update_paragraph_style(
     return f"Applied paragraph formatting ({', '.join(summary_parts)}) to range {start_index}-{end_index} in document {document_id}. Link: {link}"
 
 
+async def _download_checklist_export(request: Any, document_id: str) -> bytes | None:
+    # A timed-out worker must never share its connection with Drive comments.
+    try:
+        with closing(
+            google_auth_httplib2.AuthorizedHttp(
+                request.http.credentials,
+                http=httplib2.Http(timeout=get_google_api_timeout()),
+            )
+        ) as transport:
+            request.http = transport
+            return await download_media_bytes(request, file_id=document_id)
+    except Exception as exc:
+        logger.warning(
+            "Markdown export failed (%s), using strikethrough", type(exc).__name__
+        )
+        return None
+
+
 @server.tool(
     title="Get Doc as Markdown",
     annotations=ToolAnnotations(
@@ -2964,24 +2986,23 @@ async def get_doc_as_markdown(
     # Only the Drive markdown export knows which native checkboxes are ticked.
     if re.search(r"^\s*- \[[ x]\] ", markdown, re.MULTILINE):
         try:
+            request = drive_service.files().export_media(
+                fileId=document_id, mimeType="text/markdown"
+            )
+            # Let the worker close its transport after the last read, even on timeout.
             exported = await asyncio.wait_for(
-                download_media_bytes(
-                    drive_service.files().export_media(
-                        fileId=document_id, mimeType="text/markdown"
-                    ),
-                    file_id=document_id,
-                ),
+                asyncio.shield(_download_checklist_export(request, document_id)),
                 timeout=30,
             )
-            markdown = convert_doc_to_markdown(
-                doc,
-                include_colors=include_colors,
-                checklist_states=parse_checklist_states(exported.decode("utf-8")),
-            )
-        except Exception as e:
+            if exported is not None:
+                markdown = convert_doc_to_markdown(
+                    doc,
+                    include_colors=include_colors,
+                    checklist_states=parse_checklist_states(exported.decode("utf-8")),
+                )
+        except Exception as exc:
             logger.warning(
-                f"[get_doc_as_markdown] Markdown export failed, inferring checkbox "
-                f"state from strikethrough: {e}"
+                "Markdown export failed (%s), using strikethrough", type(exc).__name__
             )
     if notice:
         markdown = f"*{notice}*\n\n{markdown}"
